@@ -1,24 +1,64 @@
 use crate::sysv64;
-use anyhow::Result;
-use log::{debug, info, warn};
-use memmap2::{MmapOptions, MmapMut};
+use anyhow::{anyhow, bail, Result};
+use log::{debug, info};
+use memmap2::{MmapMut, MmapOptions};
 use region::{page, Protection};
-use std::cmp::max;
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::CStr;
 use std::fmt::{Display, Formatter};
-use std::{fs, slice};
 use std::os::raw::{c_char, c_void};
 use std::ptr::null_mut;
-use xmas_elf::ElfFile;
+use std::{fs, slice};
 use xmas_elf::program::{ProgramHeader, Type};
 use xmas_elf::sections::{SectionData, ShType};
 use xmas_elf::symbol_table::Entry;
+use xmas_elf::ElfFile;
 use zero::read_str;
 
 use crate::hook_manager::get_hooks;
-use crate::relocation_types::{RelocationType, RelocType};
+use crate::relocation_types::{RelocType, RelocationType};
+
+/// A load bias must preserve ELF alignment (notably AArch64 ADRP's 4 KiB pages).
+/// Find a bias whose host pages never mix writable data and executable code.
+fn page_layout(
+    segments: &[(usize, usize, Protection)],
+    alignment: usize,
+    page_size: usize,
+) -> Result<(usize, Vec<Protection>)> {
+    if segments.is_empty() || !alignment.is_power_of_two() || !page_size.is_power_of_two() {
+        bail!("invalid ELF load layout");
+    }
+    let end = segments.iter().try_fold(0usize, |end, (start, size, _)| {
+        start
+            .checked_add(*size)
+            .map(|value| end.max(value))
+            .ok_or_else(|| anyhow!("ELF segment overflow"))
+    })?;
+    for bias in (0..page_size).step_by(alignment) {
+        let size = end
+            .checked_add(bias)
+            .and_then(|n| n.checked_add(page_size - 1))
+            .ok_or_else(|| anyhow!("ELF mapping overflow"))?
+            / page_size;
+        let mut pages = vec![Protection::NONE; size];
+        for &(start, length, protection) in segments {
+            if length == 0 {
+                continue;
+            }
+            for page in (start + bias) / page_size..=(start + bias + length - 1) / page_size {
+                pages[page] |= protection;
+            }
+        }
+        if pages
+            .iter()
+            .all(|p| !(p.contains(Protection::WRITE) && p.contains(Protection::EXECUTE)))
+        {
+            return Ok((bias, pages));
+        }
+    }
+    bail!("ELF segments cannot be mapped on this host without writable executable pages")
+}
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 type DynEntry = xmas_elf::symbol_table::DynEntry64;
@@ -78,7 +118,12 @@ impl<'a> GnuHashTable<'a> {
         h
     }
 
-    pub unsafe fn lookup(&self, android_library: &AndroidLibrary, symbol: &str, dynstrtab: &[u8]) -> Option<*const ()> {
+    pub unsafe fn lookup(
+        &self,
+        android_library: &AndroidLibrary,
+        symbol: &str,
+        dynstrtab: &[u8],
+    ) -> Option<*const ()> {
         let hash = Self::hash(symbol);
 
         const MASK_LOWEST_BIT: u32 = 0xffff_fffe;
@@ -97,7 +142,13 @@ impl<'a> GnuHashTable<'a> {
             if (hash == (hash2 & MASK_LOWEST_BIT))
                 && (symbol == read_str(&dynstrtab[(symb.name() as usize)..]))
             {
-                return Some(android_library.memory_map.as_ptr().offset((symb.value() as usize + android_library.alignment_offset) as isize) as *const ());
+                return Some(
+                    android_library
+                        .memory_map
+                        .as_ptr()
+                        .offset((symb.value() as usize + android_library.alignment_offset) as isize)
+                        as *const (),
+                );
             }
             // Chain ends with an element with the lowest bit set to 1.
             if hash2 & 1 == 1 {
@@ -114,19 +165,25 @@ pub struct AndroidLibrary<'a> {
     pub(crate) dyn_symbols: &'a [DynEntry],
     pub(crate) dyn_strs: &'a [u8],
     pub(crate) alignment_offset: usize,
-    pub(crate) gnu_hash_table: Option<GnuHashTable<'a>>
+    pub(crate) gnu_hash_table: Option<GnuHashTable<'a>>,
 }
 
 impl AndroidLibrary<'_> {
     pub fn get_symbol(&self, symbol_name: &str) -> Option<*const ()> {
         let elf_file = ElfFile::new(&self.file).unwrap();
         match &self.gnu_hash_table {
-            Some(hash_table) => {
-                unsafe {
-                    hash_table.lookup(&self, symbol_name, self.dyn_strs)
-                }
-            }
-            None => unsafe { self.dyn_symbols.iter().find(|sym| sym.get_name(&elf_file) == Ok(symbol_name)).map(|s| self.memory_map.as_ptr().offset((s.value() as usize + self.alignment_offset) as isize) as *const ()) }
+            Some(hash_table) => unsafe { hash_table.lookup(&self, symbol_name, self.dyn_strs) },
+            None => unsafe {
+                self.dyn_symbols
+                    .iter()
+                    .find(|sym| sym.get_name(&elf_file) == Ok(symbol_name))
+                    .map(|s| {
+                        self.memory_map
+                            .as_ptr()
+                            .offset((s.value() as usize + self.alignment_offset) as isize)
+                            as *const ()
+                    })
+            },
         }
     }
     #[sysv64]
@@ -147,11 +204,13 @@ impl AndroidLibrary<'_> {
         let _path: String;
         #[cfg(target_family = "windows")]
         {
-            _path = path_str.chars()
+            _path = path_str
+                .chars()
                 .map(|x| match x {
                     '\\' => '/',
-                    c => c
-                }).collect::<String>();
+                    c => c,
+                })
+                .collect::<String>();
 
             path_str = _path.as_str();
         }
@@ -197,14 +256,21 @@ impl AndroidLibrary<'_> {
                 "dlopen" => Self::dlopen as *const (),
                 "dlsym" => Self::dlsym as *const (),
                 "dlclose" => Self::dlclose as *const (),
-                _ => Self::undefined_symbol_stub as *const ()
+                _ => Self::undefined_symbol_stub as *const (),
             }
         }
     }
 
-    fn absolute_reloc<T: Entry>(memory_map: &mut MmapMut, dynsym: &[T], dynstrings: &[u8], hooks: &HashMap<String, usize>, index: usize, offset: usize, addend: usize) {
-        let name =
-            read_str(&dynstrings[(dynsym[index].name() as usize)..]);
+    fn absolute_reloc<T: Entry>(
+        memory_map: &mut MmapMut,
+        dynsym: &[T],
+        dynstrings: &[u8],
+        hooks: &HashMap<String, usize>,
+        index: usize,
+        offset: usize,
+        addend: usize,
+    ) {
+        let name = read_str(&dynstrings[(dynsym[index].name() as usize)..]);
         let symbol = Self::symbol_finder(name, hooks);
 
         // addend is always 0, but we still add it to be safe
@@ -221,76 +287,37 @@ impl AndroidLibrary<'_> {
         memory_map[offset..offset + relocated.len()].copy_from_slice(&relocated);
     }
 
-    #[cfg(not(target_arch="aarch64"))]
-    const MAX_PAGE_SIZE: usize = 4096;
-
-    #[cfg(target_arch="aarch64")]
-    const MAX_PAGE_SIZE: usize = 65536;
-
     pub fn load<'a>(path: &str) -> Result<AndroidLibrary<'a>> {
         let file = Box::new(fs::read(path)?);
         let file_leak_ptr = Box::into_raw(file);
         let file_leak = unsafe { file_leak_ptr.as_ref().unwrap() };
-        let elf_file = ElfFile::new(&file_leak).map_err(|err| AndroidLoaderErr::ElfParsingError(err.to_string()))?;
+        let elf_file = ElfFile::new(&file_leak)
+            .map_err(|err| AndroidLoaderErr::ElfParsingError(err.to_string()))?;
 
-        let mut minimum = usize::MAX;
-        let mut maximum = usize::MIN;
-
-        let mut is_incompatible = false;
-        let mut offset = 0;
-        let mut overall_protection = Protection::NONE;
-
+        let mut segments = Vec::new();
+        let mut alignment = 4096usize;
         for header in elf_file.program_iter() {
             if header.get_type() == Ok(Type::Load) {
                 let flags = header.flags();
-
-                let start = region::page::floor(header.virtual_addr() as *const ()) as usize;
-                let end = region::page::ceil(
-                    (header.virtual_addr() as usize + header.mem_size() as usize)
-                        as *const (),
-                ) as usize;
-
-                if offset == 0 {
-                    let mut prot = Protection::NONE.bits();
-                    if flags.is_read() {
-                        prot |= Protection::READ.bits();
-                    }
-                    if flags.is_write() {
-                        prot |= Protection::WRITE.bits();
-                    }
-                    if flags.is_execute() {
-                        prot |= Protection::EXECUTE.bits();
-                    }
-                    overall_protection |= Protection::from_bits_truncate(prot);
-                    if overall_protection == Protection::READ_WRITE_EXECUTE {
-                        offset = page::ceil(start as *const ()) as usize - start;
-                    }
+                let mut protection = Protection::READ;
+                if flags.is_write() {
+                    protection |= Protection::WRITE;
                 }
-
-                if !is_incompatible && page::ceil(maximum as *const ()) as usize > start {
-                    is_incompatible = true;
-                    warn!("library has not been made for this CPU. It may crash!");
+                if flags.is_execute() {
+                    protection |= Protection::EXECUTE;
                 }
-
-                if start < minimum {
-                    minimum = start;
-                }
-
-                if end > maximum {
-                    maximum = end;
-                }
+                alignment = alignment.max(header.align() as usize);
+                segments.push((
+                    header.virtual_addr() as usize,
+                    header.mem_size() as usize,
+                    protection,
+                ));
             }
         }
-
-        let alloc_start = region::page::floor(minimum as *const ()) as usize;
-        let alloc_end = region::page::ceil(maximum as *const ()) as usize;
-
-        if !is_incompatible {
-            offset = 0;
-        }
-
-        let mut memory_map = MmapOptions::new().len(alloc_end - alloc_start).map_anon()?;
-        let addr = memory_map.as_ptr() as usize + offset;
+        let (offset, protections) = page_layout(&segments, alignment, page::size())?;
+        let mut memory_map = MmapOptions::new()
+            .len(protections.len() * page::size())
+            .map_anon()?;
 
         for program_header in elf_file.program_iter() {
             if program_header.get_type() == Ok(Type::Load) {
@@ -299,58 +326,12 @@ impl AndroidLibrary<'_> {
                     ProgramHeader::Ph64(inner) => inner.raw_data(&elf_file),
                 };
 
-                let virtual_addr = program_header.virtual_addr() as usize;
-                let mem_size = program_header.mem_size() as usize;
+                let virtual_addr = program_header.virtual_addr() as usize + offset;
                 let file_size = program_header.file_size() as usize;
-
-                let start_addr = region::page::floor((addr + virtual_addr) as *const c_void) as *mut c_void;
-                let end_addr = region::page::ceil((addr + virtual_addr + mem_size) as *const c_void);
-                let mut header_debug = format!(
-                    "{:x} - {:x} (mem_sz: {}, file_sz: {}) [",
-                    start_addr as usize, end_addr as usize, mem_size, file_size
-                );
-
-                let is_standard_page = region::page::size() <= Self::MAX_PAGE_SIZE;
-
-                let flags = program_header.flags();
-                let mut prot = Protection::NONE.bits();
-                if flags.is_read() || !is_standard_page {
-                    header_debug += "R";
-                    prot |= Protection::READ.bits();
-                } else {
-                    header_debug += "-";
+                if file_size > program_header.mem_size() as usize {
+                    bail!("ELF file segment exceeds memory segment");
                 }
-                if flags.is_write() || !is_standard_page {
-                    header_debug += "W";
-                    prot |= Protection::WRITE.bits();
-                } else {
-                    header_debug += "-";
-                }
-                if flags.is_execute() || !is_standard_page {
-                    header_debug += "X]";
-                    prot |= Protection::EXECUTE.bits();
-                } else {
-                    header_debug += "-]";
-                }
-                debug!("{header_debug}");
-
-                unsafe {
-                    region::protect(
-                        start_addr,
-                        end_addr as usize - start_addr as usize,
-                        Protection::READ_WRITE,
-                    )?;
-                }
-
                 memory_map[virtual_addr..virtual_addr + file_size].copy_from_slice(data);
-
-                unsafe {
-                    region::protect(
-                        start_addr,
-                        end_addr as usize - start_addr as usize,
-                        Protection::from_bits_truncate(prot) | Protection::READ,
-                    )?;
-                }
             }
         }
 
@@ -362,70 +343,136 @@ impl AndroidLibrary<'_> {
         for section in elf_file.section_iter() {
             match section.get_type() {
                 Ok(ShType::OsSpecific(0x6FFFFFF6)) => unsafe {
-                    gnu_hash_table = Some(GnuHashTable::new(section.raw_data(&elf_file), dyn_symbols));
-                }
+                    gnu_hash_table =
+                        Some(GnuHashTable::new(section.raw_data(&elf_file), dyn_symbols));
+                },
                 Ok(ShType::StrTab) => {
                     if section.get_name(&elf_file) == Ok(".dynstr") {
                         dyn_strings = section.raw_data(&elf_file);
                     }
                 }
                 Ok(ShType::DynSym) => {
-                    dyn_symbols = match section.get_data(&elf_file).map_err(|err| AndroidLoaderErr::ElfParsingError(err.to_string()))? { // FIXME expensive
+                    dyn_symbols = match section
+                        .get_data(&elf_file)
+                        .map_err(|err| AndroidLoaderErr::ElfParsingError(err.to_string()))?
+                    {
+                        // FIXME expensive
                         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                         SectionData::DynSymbolTable64(entries) => entries,
                         #[cfg(any(target_arch = "x86", target_arch = "arm"))]
                         SectionData::DynSymbolTable32(entries) => entries,
-                        _ => return Err(AndroidLoaderErr::ElfParsingError("Unsupported Dynamic symbol table data".to_string()).into())
+                        _ => {
+                            return Err(AndroidLoaderErr::ElfParsingError(
+                                "Unsupported Dynamic symbol table data".to_string(),
+                            )
+                            .into())
+                        }
                     };
                 }
-                Ok(ShType::Rel) | Ok(ShType::Rela) => {
-                    match section.get_data(&elf_file) {
-                        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                        Ok(SectionData::Rela64(relocations)) => {
-                            for relocation in relocations {
-                                match RelocationType::from(relocation.get_type()) {
-                                    RelocationType::Absolute | RelocationType::GlobalData | RelocationType::JumpSlot => {
-                                        Self::absolute_reloc(&mut memory_map, dyn_symbols, dyn_strings, &hooks, relocation.get_symbol_table_index() as usize, relocation.get_offset() as usize + offset, relocation.get_addend() as usize);
-                                    }
-                                    RelocationType::Relative => {
-                                        Self::relative_reloc(&mut memory_map, relocation.get_offset() as usize + offset, relocation.get_addend() as usize);
-                                    }
-                                    RelocationType::Unknown(reloc_number) => {
-                                        return Err(AndroidLoaderErr::UnsupportedRelocation(reloc_number).into());
-                                    }
+                Ok(ShType::Rel) | Ok(ShType::Rela) => match section.get_data(&elf_file) {
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    Ok(SectionData::Rela64(relocations)) => {
+                        for relocation in relocations {
+                            match RelocationType::from(relocation.get_type()) {
+                                RelocationType::Absolute
+                                | RelocationType::GlobalData
+                                | RelocationType::JumpSlot => {
+                                    Self::absolute_reloc(
+                                        &mut memory_map,
+                                        dyn_symbols,
+                                        dyn_strings,
+                                        &hooks,
+                                        relocation.get_symbol_table_index() as usize,
+                                        relocation.get_offset() as usize + offset,
+                                        relocation.get_addend() as usize,
+                                    );
+                                }
+                                RelocationType::Relative => {
+                                    Self::relative_reloc(
+                                        &mut memory_map,
+                                        relocation.get_offset() as usize + offset,
+                                        (relocation.get_addend() as usize).wrapping_add(offset),
+                                    );
+                                }
+                                RelocationType::Unknown(reloc_number) => {
+                                    return Err(AndroidLoaderErr::UnsupportedRelocation(
+                                        reloc_number,
+                                    )
+                                    .into());
                                 }
                             }
                         }
-                        #[cfg(any(target_arch = "x86", target_arch = "arm"))]
-                        Ok(SectionData::Rel32(relocations)) => {
-                            for relocation in relocations {
-                                let offset = relocation.get_offset() as usize + offset;
-                                let addend = usize::from_ne_bytes(
-                                    memory_map[offset
-                                        ..offset + std::mem::size_of::<usize>()]
-                                        .try_into()
-                                        .unwrap(),
-                                );
-                                match RelocationType::from(relocation.get_type()) {
-                                    RelocationType::Absolute => {
-                                        Self::absolute_reloc(&mut memory_map, dyn_symbols, dyn_strings, &hooks, relocation.get_symbol_table_index() as usize, offset, 0);
-                                    }
-                                    RelocationType::GlobalData | RelocationType::JumpSlot => {
-                                        Self::absolute_reloc(&mut memory_map, dyn_symbols, dyn_strings, &hooks, relocation.get_symbol_table_index() as usize, offset, addend);
-                                    }
-                                    RelocationType::Relative => {
-                                        Self::relative_reloc(&mut memory_map, offset, addend);
-                                    }
-                                    RelocationType::Unknown(reloc_number) => {
-                                        return Err(AndroidLoaderErr::UnsupportedRelocation(reloc_number).into());
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
                     }
-                }
+                    #[cfg(any(target_arch = "x86", target_arch = "arm"))]
+                    Ok(SectionData::Rel32(relocations)) => {
+                        for relocation in relocations {
+                            let location = relocation.get_offset() as usize + offset;
+                            let addend = usize::from_ne_bytes(
+                                memory_map[location..location + std::mem::size_of::<usize>()]
+                                    .try_into()
+                                    .unwrap(),
+                            );
+                            match RelocationType::from(relocation.get_type()) {
+                                RelocationType::Absolute => {
+                                    Self::absolute_reloc(
+                                        &mut memory_map,
+                                        dyn_symbols,
+                                        dyn_strings,
+                                        &hooks,
+                                        relocation.get_symbol_table_index() as usize,
+                                        location,
+                                        0,
+                                    );
+                                }
+                                RelocationType::GlobalData | RelocationType::JumpSlot => {
+                                    Self::absolute_reloc(
+                                        &mut memory_map,
+                                        dyn_symbols,
+                                        dyn_strings,
+                                        &hooks,
+                                        relocation.get_symbol_table_index() as usize,
+                                        location,
+                                        addend,
+                                    );
+                                }
+                                RelocationType::Relative => {
+                                    Self::relative_reloc(
+                                        &mut memory_map,
+                                        location,
+                                        addend.wrapping_add(offset),
+                                    );
+                                }
+                                RelocationType::Unknown(reloc_number) => {
+                                    return Err(AndroidLoaderErr::UnsupportedRelocation(
+                                        reloc_number,
+                                    )
+                                    .into());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
+            }
+        }
+
+        // Copy and relocate while non-executable; publish the merged permissions
+        // once, so an overlapping read-only/data segment cannot erase RX access.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        unsafe {
+            extern "C" {
+                fn sys_icache_invalidate(start: *const c_void, length: usize);
+            }
+            sys_icache_invalidate(memory_map.as_ptr() as *const c_void, memory_map.len());
+        }
+        for (index, protection) in protections.into_iter().enumerate() {
+            unsafe {
+                region::protect(
+                    memory_map.as_ptr().add(index * page::size()),
+                    page::size(),
+                    protection,
+                )?;
             }
         }
 
@@ -435,7 +482,7 @@ impl AndroidLibrary<'_> {
             gnu_hash_table,
             dyn_symbols,
             alignment_offset: offset,
-            dyn_strs: dyn_strings
+            dyn_strs: dyn_strings,
         };
 
         Ok(android_library)
@@ -445,7 +492,7 @@ impl AndroidLibrary<'_> {
 #[derive(Debug)]
 enum AndroidLoaderErr {
     ElfParsingError(String),
-    UnsupportedRelocation(RelocType)
+    UnsupportedRelocation(RelocType),
 }
 
 impl Display for AndroidLoaderErr {
@@ -458,7 +505,57 @@ impl Error for AndroidLoaderErr {}
 
 #[cfg(test)]
 mod tests {
+    use super::page_layout;
     use crate::android_library::GnuHashTable;
+    use region::Protection as P;
+
+    #[test]
+    fn android_4k_segments_remain_w_x_on_larger_host_pages() {
+        let core = [
+            (0, 0x49d80, P::READ),
+            (0x4a000, 0x168f50, P::READ_EXECUTE),
+            (0x1b3000, 0x315c, P::READ_WRITE),
+        ];
+        for size in [4096, 16384, 65536] {
+            let (bias, pages) = page_layout(&core, 4096, size).unwrap();
+            assert_eq!(bias % 4096, 0);
+            let final_instruction = (bias + 0x1b2000) / size;
+            assert!(pages[final_instruction].contains(P::EXECUTE));
+            assert!(!pages[final_instruction].contains(P::WRITE));
+            assert!(pages[(bias + 0x1b3000) / size].contains(P::WRITE));
+        }
+    }
+
+    #[test]
+    fn incompatible_writable_code_is_rejected() {
+        assert!(page_layout(&[(0, 4, P::READ_WRITE_EXECUTE)], 4096, 16384).is_err());
+        assert!(page_layout(&[(usize::MAX, 2, P::READ)], 4096, 16384).is_err());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn biased_code_executes_and_relative_relocation_uses_load_bias() {
+        use super::AndroidLibrary;
+        use memmap2::MmapOptions;
+        let page = region::page::size();
+        let bias = 4096;
+        let mut memory = MmapOptions::new().len(page * 2).map_anon().unwrap();
+        // mov w0, #42; ret
+        memory[bias..bias + 8].copy_from_slice(&[0x40, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6]);
+        AndroidLibrary::relative_reloc(&mut memory, page, bias);
+        let pointer = usize::from_ne_bytes(memory[page..page + 8].try_into().unwrap());
+        assert_eq!(pointer, memory.as_ptr() as usize + bias);
+        unsafe {
+            extern "C" {
+                fn sys_icache_invalidate(start: *const std::ffi::c_void, length: usize);
+            }
+            sys_icache_invalidate(memory.as_ptr() as *const _, page);
+            region::protect(memory.as_ptr(), page, P::READ_EXECUTE).unwrap();
+            let function: unsafe extern "C" fn() -> u32 = std::mem::transmute(pointer);
+            assert_eq!(function(), 42);
+            memory[page] = 1;
+        }
+    }
 
     #[test]
     fn gnu_hash_tests() {
